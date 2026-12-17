@@ -1,4 +1,4 @@
-```yaml
+
 name: Build, push and deploy to Amazon EKS
 
 on:
@@ -198,4 +198,3 @@ jobs:
           echo "LoadBalancer hostname is not available yet."
           echo "Check: kubectl describe service aircraft-frontend"
           exit 1
-```
