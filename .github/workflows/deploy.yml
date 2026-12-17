@@ -1,3 +1,4 @@
+```yaml
 name: Build, push and deploy to Amazon EKS
 
 on:
@@ -27,10 +28,44 @@ jobs:
   test-build-deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 35
+
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
+      # STEP 1: Generate and inspect GitHub OIDC token
+      - name: Generate and inspect OIDC token
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken("sts.amazonaws.com");
+
+            if (!token) {
+              throw new Error("OIDC token generation failed");
+            }
+
+            const payload = JSON.parse(
+              Buffer.from(
+                token.split('.')[1],
+                'base64url'
+              ).toString()
+            );
+
+            console.log("OIDC token generated successfully");
+            console.log("OIDC token claims:");
+
+            console.log(JSON.stringify({
+              iss: payload.iss,
+              aud: payload.aud,
+              sub: payload.sub,
+              repository: payload.repository,
+              ref: payload.ref,
+              exp: payload.exp
+            }, null, 2));
+
+            console.log("Actual token hidden for security.");
+
+      # STEP 2: Configure Python
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -45,6 +80,7 @@ jobs:
           python -m compileall -q backend
           PYTHONPATH=backend python -c "from app import app; assert app.title == \"Aircraft Maintenance API\""
 
+      # STEP 3: Configure Node.js
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -58,17 +94,26 @@ jobs:
           npm ci
           npm run build
 
-      - name: Configure AWS credentials using GitHub OIDC
+      # STEP 4: Configure AWS credentials using GitHub OIDC
+      - name: Configure AWS credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: github-aircraft-deploy
 
+      # STEP 5: Verify AWS identity
+      - name: Verify AWS identity
+        run: |
+          echo "Checking AWS authentication..."
+          aws sts get-caller-identity
+
+      # STEP 6: Login to Amazon ECR
       - name: Login to Amazon ECR
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
+      # STEP 7: Build and push backend image
       - name: Build and push backend image
         env:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
@@ -80,6 +125,7 @@ jobs:
             backend
           docker push "$REGISTRY/$ECR_BACKEND_REPOSITORY:$IMAGE_TAG"
 
+      # STEP 8: Build and push frontend image
       - name: Build and push frontend image
         env:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
@@ -92,6 +138,7 @@ jobs:
             frontend
           docker push "$REGISTRY/$ECR_FRONTEND_REPOSITORY:$IMAGE_TAG"
 
+      # STEP 9: Configure kubectl
       - name: Configure kubectl
         run: |
           aws eks update-kubeconfig \
@@ -99,6 +146,7 @@ jobs:
             --name "$EKS_CLUSTER_NAME"
           kubectl version --client
 
+      # STEP 10: Create or update backend credentials Secret
       - name: Create or update backend credentials Secret
         env:
           AI_CREDITS_API_KEY: ${{ secrets.AI_CREDITS_API_KEY }}
@@ -106,11 +154,13 @@ jobs:
         run: |
           test -n "$AI_CREDITS_API_KEY" || (echo "Missing GitHub secret AI_CREDITS_API_KEY" && exit 1)
           test -n "$AI_CREDITS_BASE_URL" || (echo "Missing GitHub secret AI_CREDITS_BASE_URL" && exit 1)
+
           kubectl create secret generic aircraft-backend-secrets \
             --from-literal=AI_CREDITS_API_KEY="$AI_CREDITS_API_KEY" \
             --from-literal=AI_CREDITS_BASE_URL="$AI_CREDITS_BASE_URL" \
             --dry-run=client -o yaml | kubectl apply -f -
 
+      # STEP 11: Render and apply Kubernetes manifests
       - name: Render and apply Kubernetes manifests
         env:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
@@ -119,9 +169,11 @@ jobs:
           export BACKEND_IMAGE="$REGISTRY/$ECR_BACKEND_REPOSITORY:$IMAGE_TAG"
           export FRONTEND_IMAGE="$REGISTRY/$ECR_FRONTEND_REPOSITORY:$IMAGE_TAG"
           export AI_CREDITS_MODEL="${{ vars.AI_CREDITS_MODEL || 'gpt-4o-mini' }}"
+
           ./scripts/render-k8s.sh .rendered-k8s
           kubectl apply -f .rendered-k8s/
 
+      # STEP 12: Wait for rollout
       - name: Wait for rollout
         run: |
           kubectl rollout status deployment/aircraft-backend --timeout=5m
@@ -129,15 +181,21 @@ jobs:
           kubectl get pods -o wide
           kubectl get service aircraft-frontend
 
+      # STEP 13: Show frontend LoadBalancer hostname
       - name: Show frontend LoadBalancer hostname
         run: |
           for attempt in $(seq 1 30); do
             HOSTNAME="$(kubectl get service aircraft-frontend -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+
             if [ -n "$HOSTNAME" ]; then
               echo "Application URL: http://$HOSTNAME"
               exit 0
             fi
+
             sleep 20
           done
-          echo "LoadBalancer hostname is not available yet. Check: kubectl describe service aircraft-frontend"
+
+          echo "LoadBalancer hostname is not available yet."
+          echo "Check: kubectl describe service aircraft-frontend"
           exit 1
+```
