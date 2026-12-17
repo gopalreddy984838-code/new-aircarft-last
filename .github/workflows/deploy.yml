@@ -170,7 +170,7 @@ jobs:
           export FRONTEND_IMAGE="$REGISTRY/$ECR_FRONTEND_REPOSITORY:$IMAGE_TAG"
           export AI_CREDITS_MODEL="${{ vars.AI_CREDITS_MODEL || 'gpt-4o-mini' }}"
 
-          ./scripts/render-k8s.sh .rendered-k8s
+          bash ./scripts/render-k8s.sh .rendered-k8s
           kubectl apply -f .rendered-k8s/
 
       # STEP 12: Wait for rollout
