@@ -26,46 +26,20 @@ env:
 
 jobs:
   test-build-deploy:
+    name: Build and Deploy Aircraft Management
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
 
     steps:
+      # -------------------------------------
+      # 1. Checkout source code
+      # -------------------------------------
       - name: Checkout source
         uses: actions/checkout@v4
 
-      # STEP 1: Generate and inspect GitHub OIDC token
-      - name: Generate and inspect OIDC token
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const token = await core.getIDToken("sts.amazonaws.com");
-
-            if (!token) {
-              throw new Error("OIDC token generation failed");
-            }
-
-            const payload = JSON.parse(
-              Buffer.from(
-                token.split('.')[1],
-                'base64url'
-              ).toString()
-            );
-
-            console.log("OIDC token generated successfully");
-            console.log("OIDC token claims:");
-
-            console.log(JSON.stringify({
-              iss: payload.iss,
-              aud: payload.aud,
-              sub: payload.sub,
-              repository: payload.repository,
-              ref: payload.ref,
-              exp: payload.exp
-            }, null, 2));
-
-            console.log("Actual token hidden for security.");
-
-      # STEP 2: Configure Python
+      # -------------------------------------
+      # 2. Setup Python
+      # -------------------------------------
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -78,9 +52,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
           python -m compileall -q backend
-          PYTHONPATH=backend python -c "from app import app; assert app.title == \"Aircraft Maintenance API\""
+          PYTHONPATH=backend python -c "from app import app; assert app.title == 'Aircraft Maintenance API'"
 
-      # STEP 3: Configure Node.js
+      # -------------------------------------
+      # 3. Setup Node.js
+      # -------------------------------------
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -88,113 +64,281 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      # -------------------------------------
+      # 4. Build React frontend
+      # -------------------------------------
       - name: Build frontend
         working-directory: frontend
         run: |
           npm ci
           npm run build
 
-      # STEP 4: Configure AWS credentials using GitHub OIDC
-      - name: Configure AWS credentials using OIDC
+      # -------------------------------------
+      # 5. Configure AWS OIDC
+      # -------------------------------------
+      - name: Configure AWS credentials using GitHub OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: github-aircraft-deploy
 
-      # STEP 5: Verify AWS identity
-      - name: Verify AWS identity
+      # -------------------------------------
+      # 6. Verify AWS account
+      # -------------------------------------
+      - name: Verify AWS account
+        env:
+          EXPECTED_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
         run: |
-          echo "Checking AWS authentication..."
-          aws sts get-caller-identity
+          set -euo pipefail
 
-      # STEP 6: Login to Amazon ECR
+          ACTUAL_ACCOUNT_ID=$(aws sts get-caller-identity \
+            --query Account \
+            --output text)
+
+          echo "Expected AWS Account: $EXPECTED_ACCOUNT_ID"
+          echo "Connected AWS Account: $ACTUAL_ACCOUNT_ID"
+
+          if [ -n "$EXPECTED_ACCOUNT_ID" ] && \
+             [ "$ACTUAL_ACCOUNT_ID" != "$EXPECTED_ACCOUNT_ID" ]; then
+            echo "ERROR: Incorrect AWS account!"
+            exit 1
+          fi
+
+          echo "AWS account verification successful."
+
+      # -------------------------------------
+      # 7. Login to Amazon ECR
+      # -------------------------------------
       - name: Login to Amazon ECR
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      # STEP 7: Build and push backend image
+      # -------------------------------------
+      # 8. Build and push backend image
+      # -------------------------------------
       - name: Build and push backend image
         env:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
           IMAGE_TAG: ${{ github.sha }}-${{ github.run_attempt }}
         run: |
+          set -euo pipefail
+
           docker build \
             --file backend/Dockerfile \
             --tag "$REGISTRY/$ECR_BACKEND_REPOSITORY:$IMAGE_TAG" \
             backend
+
           docker push "$REGISTRY/$ECR_BACKEND_REPOSITORY:$IMAGE_TAG"
 
-      # STEP 8: Build and push frontend image
+      # -------------------------------------
+      # 9. Build and push frontend image
+      # -------------------------------------
       - name: Build and push frontend image
         env:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
           IMAGE_TAG: ${{ github.sha }}-${{ github.run_attempt }}
         run: |
+          set -euo pipefail
+
           docker build \
             --file frontend/Dockerfile \
             --build-arg VITE_API_BASE_URL=/backend \
             --tag "$REGISTRY/$ECR_FRONTEND_REPOSITORY:$IMAGE_TAG" \
             frontend
+
           docker push "$REGISTRY/$ECR_FRONTEND_REPOSITORY:$IMAGE_TAG"
 
-      # STEP 9: Configure kubectl
+      # -------------------------------------
+      # 10. Configure kubectl
+      # -------------------------------------
       - name: Configure kubectl
         run: |
+          set -euo pipefail
+
           aws eks update-kubeconfig \
             --region "$AWS_REGION" \
             --name "$EKS_CLUSTER_NAME"
-          kubectl version --client
 
-      # STEP 10: Create or update backend credentials Secret
+          kubectl version --client
+          kubectl get nodes
+
+      # -------------------------------------
+      # 11. Install Helm
+      # -------------------------------------
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+
+      # -------------------------------------
+      # 12. Install AWS Load Balancer Controller
+      # -------------------------------------
+      - name: Install AWS Load Balancer Controller
+        env:
+          LBC_ROLE_ARN: ${{ vars.AWS_LBC_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$LBC_ROLE_ARN" ]; then
+            echo "ERROR: Missing GitHub variable AWS_LBC_ROLE_ARN"
+            exit 1
+          fi
+
+          VPC_ID=$(aws eks describe-cluster \
+            --name "$EKS_CLUSTER_NAME" \
+            --region "$AWS_REGION" \
+            --query 'cluster.resourcesVpcConfig.vpcId' \
+            --output text)
+
+          if [ -z "$VPC_ID" ] || [ "$VPC_ID" = "None" ]; then
+            echo "ERROR: Unable to discover EKS VPC ID"
+            exit 1
+          fi
+
+          echo "EKS Cluster: $EKS_CLUSTER_NAME"
+          echo "VPC ID: $VPC_ID"
+          echo "Installing AWS Load Balancer Controller..."
+
+          helm repo add eks https://aws.github.io/eks-charts
+          helm repo update
+
+          helm upgrade --install aws-load-balancer-controller \
+            eks/aws-load-balancer-controller \
+            --version 1.13.0 \
+            --namespace kube-system \
+            --set clusterName="$EKS_CLUSTER_NAME" \
+            --set region="$AWS_REGION" \
+            --set vpcId="$VPC_ID" \
+            --set serviceAccount.create=true \
+            --set serviceAccount.name=aws-load-balancer-controller \
+            --set-string "serviceAccount.annotations.eks\.amazonaws\.com/role-arn=$LBC_ROLE_ARN" \
+            --wait \
+            --timeout 5m
+
+          kubectl rollout status \
+            deployment/aws-load-balancer-controller \
+            -n kube-system \
+            --timeout=5m
+
+          echo "AWS Load Balancer Controller is ready."
+
+      # -------------------------------------
+      # 13. Create backend credentials Secret
+      # -------------------------------------
       - name: Create or update backend credentials Secret
         env:
           AI_CREDITS_API_KEY: ${{ secrets.AI_CREDITS_API_KEY }}
           AI_CREDITS_BASE_URL: ${{ secrets.AI_CREDITS_BASE_URL }}
         run: |
-          test -n "$AI_CREDITS_API_KEY" || (echo "Missing GitHub secret AI_CREDITS_API_KEY" && exit 1)
-          test -n "$AI_CREDITS_BASE_URL" || (echo "Missing GitHub secret AI_CREDITS_BASE_URL" && exit 1)
+          set -euo pipefail
+
+          test -n "$AI_CREDITS_API_KEY" || \
+            (echo "Missing GitHub secret AI_CREDITS_API_KEY" && exit 1)
+
+          test -n "$AI_CREDITS_BASE_URL" || \
+            (echo "Missing GitHub secret AI_CREDITS_BASE_URL" && exit 1)
 
           kubectl create secret generic aircraft-backend-secrets \
             --from-literal=AI_CREDITS_API_KEY="$AI_CREDITS_API_KEY" \
             --from-literal=AI_CREDITS_BASE_URL="$AI_CREDITS_BASE_URL" \
             --dry-run=client -o yaml | kubectl apply -f -
 
-      # STEP 11: Render and apply Kubernetes manifests
+      # -------------------------------------
+      # 14. Render Kubernetes manifests
+      # -------------------------------------
       - name: Render and apply Kubernetes manifests
         env:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
           IMAGE_TAG: ${{ github.sha }}-${{ github.run_attempt }}
         run: |
+          set -euo pipefail
+
           export BACKEND_IMAGE="$REGISTRY/$ECR_BACKEND_REPOSITORY:$IMAGE_TAG"
           export FRONTEND_IMAGE="$REGISTRY/$ECR_FRONTEND_REPOSITORY:$IMAGE_TAG"
           export AI_CREDITS_MODEL="${{ vars.AI_CREDITS_MODEL || 'gpt-4o-mini' }}"
 
-          bash ./scripts/render-k8s.sh .rendered-k8s
+          ./scripts/render-k8s.sh .rendered-k8s
+
           kubectl apply -f .rendered-k8s/
 
-      # STEP 12: Wait for rollout
-      - name: Wait for rollout
+      # -------------------------------------
+      # 15. Wait for application rollout
+      # -------------------------------------
+      - name: Wait for application rollout
         run: |
-          kubectl rollout status deployment/aircraft-backend --timeout=5m
-          kubectl rollout status deployment/aircraft-frontend --timeout=5m
-          kubectl get pods -o wide
-          kubectl get service aircraft-frontend
+          set -euo pipefail
 
-      # STEP 13: Show frontend LoadBalancer hostname
-      - name: Show frontend LoadBalancer hostname
+          kubectl rollout status \
+            deployment/aircraft-backend \
+            --timeout=5m
+
+          kubectl rollout status \
+            deployment/aircraft-frontend \
+            --timeout=5m
+
+          kubectl get pods -o wide
+          kubectl get services
+
+      # -------------------------------------
+      # 16. Wait for LoadBalancer hostname
+      # -------------------------------------
+      - name: Wait for frontend LoadBalancer hostname
         run: |
+          set -euo pipefail
+
+          echo "Waiting for AWS Network Load Balancer..."
+
           for attempt in $(seq 1 30); do
-            HOSTNAME="$(kubectl get service aircraft-frontend -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+
+            HOSTNAME=$(kubectl get service aircraft-frontend \
+              -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
 
             if [ -n "$HOSTNAME" ]; then
+              echo "LoadBalancer hostname available!"
               echo "Application URL: http://$HOSTNAME"
-              exit 0
+
+              echo "Waiting for NLB targets to become healthy..."
+              break
             fi
 
+            echo "Attempt $attempt/30: LoadBalancer still provisioning..."
             sleep 20
           done
 
-          echo "LoadBalancer hostname is not available yet."
-          echo "Check: kubectl describe service aircraft-frontend"
-          exit 1
+          if [ -z "$HOSTNAME" ]; then
+            echo "ERROR: LoadBalancer hostname not available."
+
+            kubectl describe service aircraft-frontend
+
+            kubectl get events \
+              --sort-by='.lastTimestamp' \
+              -A
+
+            kubectl logs \
+              deployment/aws-load-balancer-controller \
+              -n kube-system \
+              --tail=100 || true
+
+            exit 1
+          fi
+
+          echo "FRONTEND_URL=http://$HOSTNAME" >> "$GITHUB_ENV"
+
+      # -------------------------------------
+      # 17. Display deployment information
+      # -------------------------------------
+      - name: Deployment summary
+        run: |
+          echo "=================================="
+          echo "AIRCRAFT MANAGEMENT DEPLOYMENT"
+          echo "=================================="
+
+          echo "AWS Region: $AWS_REGION"
+          echo "EKS Cluster: $EKS_CLUSTER_NAME"
+          echo "Frontend URL: $FRONTEND_URL"
+
+          echo "=================================="
+
+          kubectl get pods -o wide
+          kubectl get svc
