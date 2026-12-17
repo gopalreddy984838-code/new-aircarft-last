@@ -1,0 +1,8 @@
+# Optional overrides. Defaults are already defined in variables.tf.
+aws_region        = "ap-south-1"
+project_name      = "aircraft-management"
+environment       = "production"
+github_owner      = "CHANGE_ME"
+github_repository = "CHANGE_ME"
+github_branch     = "main"
+cluster_endpoint_public_access_cidrs = ["0.0.0.0/0"]
